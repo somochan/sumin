@@ -1,0 +1,3 @@
+[server]
+# Match the backend's 4 MB PDF limit, so the uploader says "4MB per file" instead of 200MB.
+maxUploadSize = 4

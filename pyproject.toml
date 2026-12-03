@@ -5,7 +5,8 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "flask>=3.0",
-    "requests>=2.31"
+    "requests>=2.31",
+    "pypdf>=5.0,<7.0"
 ]
 
 [tool.vercel]

@@ -29,7 +29,7 @@ Streamlit will open the interface in your browser. The frontend calls the local 
 
 ## Paper lookup and citation network
 
-The **Paper lookup** workspace accepts a PDF (up to 10 MB), a DOI, or a title. NEXUS extracts basic PDF metadata from the first three pages, uses a DOI for an exact OpenAlex lookup whenever possible, and rejects weak title matches rather than guessing. It shows the selected paper, up to ten references, and up to ten citing papers. The full network can be downloaded as CSV.
+The **Paper lookup** workspace accepts a PDF (up to 4 MB, which fits Vercel's request limit), a DOI, or a title. NEXUS reads the PDF's metadata and first two pages (the largest text on page 1 is taken as the title), uses a DOI for an exact OpenAlex lookup whenever possible, and rejects weak title matches rather than guessing. It shows the selected paper, its ten most-cited references, and its ten most-cited citing papers. The full network can be downloaded as CSV.
 
 To improve OpenAlex rate limits, add a free personal key to `.streamlit/secrets.toml`:
 
@@ -42,10 +42,12 @@ OPENALEX_API_KEY = "your-free-openalex-key"
 1. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.
 2. In Supabase Dashboard → **Project Settings → API**, copy your project URL and **Publishable key** (or legacy `anon` key) into that file. Never use a `service_role` key.
 3. In Supabase Dashboard → **SQL Editor**, run all of `database/saved_papers.sql`. This creates both the saved-paper library and private saved-search history with Row Level Security.
-4. In Supabase Dashboard → **Authentication → URL Configuration**, set the Site URL and add `http://localhost:8501` as a redirect URL. Add your deployed app URL too when you deploy.
+4. In Supabase Dashboard → **Authentication → URL Configuration**, set the Site URL and add `http://localhost:8501/**` as a redirect URL (the `/**` is needed: Google/GitHub sign-in returns with extra details in the address). Add your deployed app URL the same way when you deploy.
 5. Email/password auth is enabled by default. For Google, create a Google OAuth Web client; for GitHub, create a GitHub OAuth App. In each provider, use Supabase's callback URL: `https://wdojtufgdqmbxzpapefg.supabase.co/auth/v1/callback`. Copy each provider's Client ID and Client Secret into its corresponding Supabase Authentication → Providers page, enable it, and save. These provider secrets belong only in the Google/GitHub and Supabase dashboards—never in this repository.
 
-The app shows the authentication screen until the user signs in. The theme picker appears in the sidebar and includes dark, blue, and light modes.
+The app shows the authentication screen until the user signs in.
+
+The **demo workspace** works without an account. With a backend on your own computer it needs no setup. With a hosted backend (for example Vercel), set the same long random `NEXUS_DEMO_KEY` in the backend's environment variables and in the frontend's `secrets.toml`; only apps that send that key can use the demo. The theme picker appears in the sidebar and includes dark, blue, and light modes.
 
 ## Current scope
 

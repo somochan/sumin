@@ -3,19 +3,28 @@ from __future__ import annotations
 
 import html
 import os
+import secrets
+import threading
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pandas as pd
 import requests
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
-from supabase import Client, create_client
+from supabase import Client, ClientOptions, create_client
+from supabase_auth import SyncMemoryStorage
+
+MAX_UPLOAD_MB = 4  # matches the backend limit, which fits Vercel's 4.5 MB request cap
+DEMO_MAX_PAPERS = 10
+OAUTH_LINK_LIFETIME = 30 * 60  # seconds a generated Google/GitHub link stays usable
 
 THEMES = {
     "Nexus Dark": ("#050609", "#101722", "#eaf6ff", "#90a4b8", "#00f5ff", "#2563eb"),
     "Midnight Blue": ("#071426", "#0d243d", "#edf7ff", "#9bb6cc", "#38bdf8", "#3b82f6"),
     "Light Modern": ("#f5f7fb", "#ffffff", "#172033", "#5e6f82", "#007c91", "#2563eb"),
 }
-st.set_page_config(page_title="NEXUS Research", page_icon="◈", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="NEXUS Research", page_icon="◈", layout="wide", initial_sidebar_state="expanded")
 
 
 def setting(name: str) -> str:
@@ -54,12 +63,103 @@ def get_auth() -> tuple[Client | None, str]:
     return st.session_state.supabase_client, setting("AUTH_REDIRECT_URL") or "http://localhost:8501"
 
 
+@st.cache_resource
+def pending_logins() -> tuple[dict[str, tuple[str, float]], threading.Lock]:
+    """Server-wide store of PKCE verifiers for Google/GitHub sign-in, keyed by a one-time nonce.
+
+    The provider sends the browser back to a brand-new Streamlit session (the button opens a new tab),
+    so the verifier cannot live in the session that started the sign-in.
+    """
+    return {}, threading.Lock()
+
+
+def remember_verifier(nonce: str, verifier: str) -> None:
+    store, lock = pending_logins()
+    now = time.time()
+    with lock:
+        for old in [n for n, (_, created) in store.items() if now - created > OAUTH_LINK_LIFETIME]:
+            del store[old]
+        store[nonce] = (verifier, now)
+
+
+def take_verifier(nonce: str) -> str | None:
+    store, lock = pending_logins()
+    with lock:
+        verifier, created = store.pop(nonce, (None, 0.0))
+    return verifier if verifier and time.time() - created <= OAUTH_LINK_LIFETIME else None
+
+
+def with_query(url: str, **params: str) -> str:
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query))
+    query.update(params)
+    # Keep a "/" before "?" so the address matches a Supabase redirect pattern like http://localhost:8501/**
+    return urlunsplit(parts._replace(path=parts.path or "/", query=urlencode(query)))
+
+
+def oauth_links(redirect: str) -> dict[str, str]:
+    """Create one Google and one GitHub link per visit (not on every rerun), each with its own verifier."""
+    cached = st.session_state.get("oauth_links")
+    if cached and time.time() - cached["created"] < OAUTH_LINK_LIFETIME - 60:
+        return cached["links"]
+    storage = SyncMemoryStorage()
+    temp = create_client(setting("SUPABASE_URL"), setting("SUPABASE_KEY"), options=ClientOptions(storage=storage))
+    links: dict[str, str] = {}
+    for provider in ("google", "github"):
+        nonce = secrets.token_urlsafe(16)
+        try:
+            result = temp.auth.sign_in_with_oauth(
+                {"provider": provider, "options": {"redirect_to": with_query(redirect, nexus_login=nonce)}}
+            )
+        except Exception:
+            continue
+        verifier = next((v for k, v in storage.storage.items() if k.endswith("-code-verifier")), None)
+        if verifier:
+            remember_verifier(nonce, verifier)
+            links[provider] = result.url
+    st.session_state.oauth_links = {"created": time.time(), "links": links}
+    return links
+
+
+def clear_workspace() -> None:
+    """Forget everything tied to the previous visitor (results, sign-in), keeping only the theme."""
+    for key in list(st.session_state.keys()):
+        if key not in {"theme", "supabase_client"}:
+            del st.session_state[key]
+
+
 def save_session(auth_response: object) -> None:
+    """Remember who signed in. The tokens stay inside the Supabase client, which refreshes them."""
     session, user = getattr(auth_response, "session", None), getattr(auth_response, "user", None)
     if not session or not user:
         raise ValueError("Supabase did not return a valid sign-in session.")
-    st.session_state.user_email = user.email
-    st.session_state.access_token = session.access_token
+    clear_workspace()
+    metadata = getattr(user, "user_metadata", None) or {}
+    st.session_state.user_email = user.email or metadata.get("user_name") or "researcher"
+
+
+def current_session(client: Client | None):
+    """Return a valid Supabase session; get_session() refreshes an expired access token."""
+    if client is None or st.session_state.get("demo_mode"):
+        return None
+    try:
+        return client.auth.get_session()
+    except Exception:
+        return None
+
+
+def sign_out(message: str | None = None) -> None:
+    client = st.session_state.get("supabase_client")
+    if client is not None and not st.session_state.get("demo_mode"):
+        try:
+            client.auth.sign_out()
+        except Exception:
+            pass  # the local session is cleared either way
+    clear_workspace()
+    st.session_state.pop("supabase_client", None)
+    if message:
+        st.session_state.flash = message
+    st.rerun()
 
 
 def nav(signed_in: bool = False) -> None:
@@ -73,27 +173,21 @@ def nav(signed_in: bool = False) -> None:
                 st.session_state.theme = choice
                 st.rerun()
         if signed_in and st.button("Sign out", use_container_width=True):
-            client, _ = get_auth()
-            if client:
-                client.auth.sign_out()
-            for key in ("user_email", "access_token", "demo_mode"):
-                st.session_state.pop(key, None)
-            st.rerun()
+            sign_out()
 
 
 def social(client: Client | None, provider: str, label: str, redirect: str) -> None:
-    if client is None:
-        st.button(label, disabled=True, use_container_width=True, key=f"missing_{provider}")
-        return
-    try:
-        result = client.auth.sign_in_with_oauth({"provider": provider, "options": {"redirect_to": redirect}})
-        st.link_button(label, result.url, use_container_width=True)
-    except Exception:
+    url = oauth_links(redirect).get(provider) if client is not None else None
+    if url:
+        st.link_button(label, url, use_container_width=True)
+    else:
         st.button(label, disabled=True, use_container_width=True, key=f"disabled_{provider}")
 
 
 def landing(client: Client | None, redirect: str) -> None:
     nav()
+    if flash := st.session_state.pop("flash", None):
+        st.info(flash)
     left, right = st.columns([1.2, 0.8], gap="large")
     with left:
         st.markdown("""<div style='padding:4rem 0 2rem'><div class='eyebrow'>RESEARCH, CONNECTED</div><div class='title'>Find the signal.<br/><span>Build the future.</span></div><p class='copy'>NEXUS brings Generative AI, Cloud Computing, and Cybersecurity research into one focused workspace.</p><div class='chips'><span class='chip'>◈ Live research data</span><span class='chip'>⌁ Citation networks</span><span class='chip'>◌ Private workspace</span></div></div>""", unsafe_allow_html=True)
@@ -110,10 +204,11 @@ def landing(client: Client | None, redirect: str) -> None:
                     st.warning("Real sign-in needs Supabase settings. Use demo mode while you configure them.")
                 else:
                     try:
-                        save_session(client.auth.sign_in_with_password({"email": email, "password": password}))
-                        st.rerun()
+                        save_session(client.auth.sign_in_with_password({"email": email.strip(), "password": password}))
                     except Exception as exc:
                         st.error(f"Sign-in failed: {exc}")
+                    else:
+                        st.rerun()
         with signup:
             with st.form("signup"):
                 email = st.text_input("Email", placeholder="you@example.com", key="new_email")
@@ -124,7 +219,7 @@ def landing(client: Client | None, redirect: str) -> None:
                     st.warning("Account creation will activate after Supabase is configured.")
                 else:
                     try:
-                        client.auth.sign_up({"email": email, "password": password, "options": {"email_redirect_to": redirect}})
+                        client.auth.sign_up({"email": email.strip(), "password": password, "options": {"email_redirect_to": redirect}})
                         st.success("Account created. Check your email to confirm it.")
                     except Exception as exc:
                         st.error(f"Account creation failed: {exc}")
@@ -138,26 +233,58 @@ def landing(client: Client | None, redirect: str) -> None:
             st.caption("Add Supabase settings to enable real accounts and social sign-in.")
         st.divider()
         if st.button("Explore demo workspace", use_container_width=True):
+            clear_workspace()
             st.session_state.user_email = "demo@nexus.local"
             st.session_state.demo_mode = True
             st.rerun()
 
 
 def callback(client: Client | None) -> None:
-    if client and (code := st.query_params.get("code")):
-        try:
-            save_session(client.auth.exchange_code_for_session({"auth_code": code}))
-            st.query_params.clear()
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Social sign-in could not finish: {exc}")
+    """Finish Google/GitHub sign-in, or welcome back a user who just confirmed their email."""
+    params = st.query_params
+    if message := params.get("error_description"):
+        st.query_params.clear()
+        st.error(f"Sign-in was cancelled or failed: {message}")
+        return
+    code = params.get("code")
+    if not client or not code:
+        return
+    nonce = params.get("nexus_login")
+    st.query_params.clear()
+    if not nonce:
+        # The email confirmation link lands here with ?code=. Supabase has already confirmed the address.
+        st.session_state.flash = "Your email is confirmed. Sign in below."
+        return
+    verifier = take_verifier(nonce)
+    if not verifier:
+        st.error(
+            "This sign-in link has expired or was already used. Choose Google or GitHub again. "
+            "If this keeps happening, add your app address with /** (for example http://localhost:8501/**) "
+            "to the Supabase redirect URLs."
+        )
+        return
+    try:
+        save_session(client.auth.exchange_code_for_session({"auth_code": code, "code_verifier": verifier}))
+    except Exception as exc:
+        st.error(f"Social sign-in could not finish: {exc}")
+        return
+    st.rerun()
 
 
 def api_headers() -> dict[str, str]:
-    headers = {"Authorization": f"Bearer {st.session_state.get('access_token', '')}"}
+    """Headers for the NEXUS API: the demo key, or a fresh (auto-refreshed) Supabase access token."""
     if st.session_state.get("demo_mode"):
-        headers["X-NEXUS-DEMO"] = "local"
-    return headers
+        return {"X-NEXUS-DEMO": setting("NEXUS_DEMO_KEY") or "local"}
+    session = current_session(client)
+    if session is None:
+        sign_out("Your session has ended. Please sign in again.")
+    return {"Authorization": f"Bearer {session.access_token}"}
+
+
+def handle_signed_out(response: requests.Response) -> None:
+    """A signed-in user whose session the API rejects is sent back to the sign-in page."""
+    if response.status_code == 401 and not st.session_state.get("demo_mode"):
+        sign_out("Your session has ended. Please sign in again.")
 
 
 def api_error(response: requests.Response) -> str:
@@ -165,6 +292,20 @@ def api_error(response: requests.Response) -> str:
         return str(response.json().get("error") or response.text)
     except ValueError:
         return response.text or "The service returned an unexpected response."
+
+
+def pdf_details(response: requests.Response) -> str:
+    """Describe what the backend read from an uploaded PDF, from an error reply."""
+    try:
+        extracted = response.json().get("input_metadata") or {}
+    except (ValueError, AttributeError):
+        return ""
+    parts = []
+    if extracted.get("title"):
+        parts.append(f"title “{extracted['title']}”")
+    if extracted.get("doi"):
+        parts.append(f"DOI {extracted['doi']}")
+    return ", ".join(parts) or ("no title or DOI" if extracted else "")
 
 
 def paper_card(paper: dict, relationship: str | None = None) -> None:
@@ -179,17 +320,21 @@ def save_papers(client: Client | None, papers: list[dict], domain: str) -> None:
     if client is None or st.session_state.get("demo_mode"):
         st.warning("Sign in with a real Supabase account before saving papers.")
         return
+    session = current_session(client)
+    if session is None:
+        sign_out("Your session has ended. Please sign in again.")
+    unique = {(paper.get("openalex_id") or str(paper["id"]).rsplit("/", 1)[-1]): paper for paper in papers}
     try:
-        user = client.auth.get_user().user
         records = [{
-            "user_id": user.id,
-            "openalex_id": paper.get("openalex_id") or str(paper["id"]).rsplit("/", 1)[-1],
+            "user_id": session.user.id,
+            "openalex_id": openalex_id,
             "title": paper["title"], "authors": paper.get("authors"),
             "publication_year": paper.get("year"), "citations": paper.get("citations", 0),
             "source": paper.get("source"), "paper_url": paper.get("url"), "domain": domain,
-        } for paper in papers]
-        client.table("saved_papers").upsert(records, on_conflict="user_id,openalex_id").execute()
-        st.success(f"Saved {len(records)} papers to your private NEXUS library.")
+        } for openalex_id, paper in unique.items()]
+        # Papers already in the library are skipped (ON CONFLICT DO NOTHING), which needs no UPDATE permission.
+        client.table("saved_papers").upsert(records, on_conflict="user_id,openalex_id", ignore_duplicates=True).execute()
+        st.success(f"Saved {len(records)} papers to your private NEXUS library. Papers already there were kept.")
     except Exception as exc:
         st.error(f"Could not save papers. Run database/saved_papers.sql in Supabase first. Details: {exc}")
 
@@ -198,9 +343,11 @@ def save_search(client: Client | None, search_type: str, *, query: str = "", dom
     if client is None or st.session_state.get("demo_mode"):
         st.warning("Sign in with a real account to save history.")
         return
+    session = current_session(client)
+    if session is None:
+        sign_out("Your session has ended. Please sign in again.")
     try:
-        user = client.auth.get_user().user
-        client.table("saved_searches").insert({"user_id": user.id, "search_type": search_type, "query": query or None, "domain": domain or None, "doi": doi or None, "openalex_id": openalex_id or None}).execute()
+        client.table("saved_searches").insert({"user_id": session.user.id, "search_type": search_type, "query": query or None, "domain": domain or None, "doi": doi or None, "openalex_id": openalex_id or None}).execute()
         st.success("Saved to your private research history.")
     except Exception as exc:
         st.error(f"Could not save history. Run database/saved_papers.sql in Supabase first. Details: {exc}")
@@ -224,15 +371,20 @@ def show_history(client: Client | None) -> None:
 def scanner() -> None:
     with st.sidebar:
         st.markdown("### Scan controls")
+        demo = bool(st.session_state.get("demo_mode"))
         domain = st.selectbox("Research domain", ["Generative AI", "Cloud Computing", "Cybersecurity"])
-        search = st.text_input("Focus topic", placeholder="e.g. large language models")
-        limit = st.slider("Results", 5, 25, 10, 5)
+        search = st.text_input("Focus topic", placeholder="e.g. large language models", disabled=demo,
+                               help="Sign in with a real account to search a focus topic." if demo else None)
+        limit = st.slider("Results", 5, DEMO_MAX_PAPERS if demo else 25, 10, 5)
+        if demo:
+            st.caption(f"Demo: up to {DEMO_MAX_PAPERS} papers per domain. Sign in for topic search and more results.")
         load = st.button("Scan research", use_container_width=True)
     st.markdown("<div style='padding:2.2rem 0 1rem'><div class='eyebrow'>● RESEARCH SCANNER</div><h1>Explore the research landscape.</h1><p class='copy'>Rank live OpenAlex papers by citation count across the three NEXUS domains.</p></div>", unsafe_allow_html=True)
     if load:
         with st.spinner("Scanning OpenAlex research records..."):
             try:
-                response = requests.get(f"{api_url()}/api/papers", params={"domain": domain, "search": search, "limit": limit}, headers=api_headers(), timeout=30)
+                response = requests.get(f"{api_url()}/api/papers", params={"domain": domain, "search": "" if demo else search, "limit": limit}, headers=api_headers(), timeout=30)
+                handle_signed_out(response)
                 if not response.ok:
                     st.error(api_error(response))
                 else:
@@ -266,11 +418,14 @@ def lookup_workspace() -> None:
     st.markdown("<div class='lookup-card'><h3>Find a paper</h3><p class='meta'>A DOI produces an exact OpenAlex match. A title must closely match before NEXUS shows a result.</p></div>", unsafe_allow_html=True)
     upload, details = st.columns([1, 1])
     with upload:
-        uploaded_pdf = st.file_uploader("Upload a research-paper PDF", type=["pdf"], help="PDF only, maximum 10 MB. NEXUS reads basic metadata and the first three pages to locate a DOI/title.")
+        uploaded_pdf = st.file_uploader("Upload a research-paper PDF", type=["pdf"], help=f"PDF only, maximum {MAX_UPLOAD_MB} MB. NEXUS reads the PDF's details and first two pages to find its DOI and title.")
     with details:
         manual_doi = st.text_input("DOI (optional)", placeholder="10.1000/example.123")
         manual_title = st.text_input("Paper title (optional)", placeholder="Exact paper title")
     if st.button("Analyze paper", type="primary", use_container_width=True):
+        if uploaded_pdf is not None and uploaded_pdf.size > MAX_UPLOAD_MB * 1024 * 1024:
+            st.error(f"That PDF is larger than {MAX_UPLOAD_MB} MB. Type its DOI or title instead.")
+            st.stop()
         with st.spinner("Verifying paper metadata and citation relationships..."):
             try:
                 if uploaded_pdf is not None:
@@ -278,9 +433,13 @@ def lookup_workspace() -> None:
                     response = requests.post(f"{api_url()}/api/paper-upload", headers=api_headers(), data={"doi": manual_doi, "title": manual_title}, files=files, timeout=60)
                 else:
                     response = requests.post(f"{api_url()}/api/paper-lookup", headers=api_headers(), json={"doi": manual_doi, "title": manual_title}, timeout=60)
+                handle_signed_out(response)
                 if not response.ok:
                     st.error(api_error(response))
                     st.session_state.pop("lookup", None)
+                    read = pdf_details(response)
+                    if read:
+                        st.caption(f"Read from the PDF: {read}. Correct it in the DOI or title box and try again.")
                 else:
                     st.session_state.lookup = response.json()
             except requests.RequestException as exc:
@@ -299,6 +458,8 @@ def lookup_workspace() -> None:
         st.caption(" · ".join(bits))
     match_label = "Exact DOI match" if result.get("match_type") == "doi" else "Close title match — verify the DOI when possible"
     st.success(match_label)
+    if result.get("warning"):
+        st.warning(result["warning"])
     paper = result["paper"]
     paper_card(paper, "VERIFIED OPENALEX RECORD")
     references, citing = result.get("references", []), result.get("citing_papers", [])
